@@ -1,0 +1,177 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: claudecode
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: claudecode-sa
+  namespace: claudecode
+  annotations:
+    azure.workload.identity/client-id: "d3810e79-ef3f-42fe-9ab2-af771484b798"
+---
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+  name: claudecode-keyvault
+  namespace: claudecode
+spec:
+  provider: azure
+  parameters:
+    usePodIdentity: "false"
+    clientID: "d3810e79-ef3f-42fe-9ab2-af771484b798"
+    keyvaultName: "meaz-prd-shd-inf-aks-kv"
+    tenantId: "dfebdc19-6c97-4fb8-bd83-77b9d7ecbf3c"
+    objects: |
+      array:
+        - |
+          objectName: meaz-prd-shd-inf-aks-claudecode-password
+          objectType: secret
+        - |
+          objectName: meaz-prd-shd-inf-aks-claudecode-pubkey
+          objectType: secret
+  secretObjects:
+    - secretName: claudecode-credentials
+      type: Opaque
+      data:
+        - objectName: meaz-prd-shd-inf-aks-claudecode-password
+          key: password
+        - objectName: meaz-prd-shd-inf-aks-claudecode-pubkey
+          key: pubkey
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: claudecode
+  namespace: claudecode
+  labels:
+    app: claudecode
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: claudecode
+  template:
+    metadata:
+      labels:
+        app: claudecode
+        azure.workload.identity/use: "true"
+    spec:
+      serviceAccountName: claudecode-sa
+
+      volumes:
+        - name: keyvault-secrets
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: claudecode-keyvault
+        - name: etc-shared
+          emptyDir: {}
+        - name: home-shared
+          emptyDir: {}
+
+      initContainers:
+        - name: claudecode-init
+          image: meazprdshdinfacr.azurecr.io/claudecode:latest
+          imagePullPolicy: Always
+          command:
+            - /bin/bash
+            - -c
+            - |
+              # Copy /etc to shared volume
+              cp -a /etc/. /etc-shared/
+
+              # Set hashed password in shared shadow file
+              HASHED=$(echo "${DEVUSER_PASSWORD}" | openssl passwd -6 -stdin)
+              sed -i "s|^claudecode:[^:]*|claudecode:${HASHED}|" /etc-shared/shadow
+              echo "Password set in shared shadow file"
+
+              # Set up SSH public key
+              mkdir -p /home-shared/.ssh
+              echo "${DEVUSER_PUBKEY}" > /home-shared/.ssh/authorized_keys
+              chmod 700 /home-shared/.ssh
+              chmod 600 /home-shared/.ssh/authorized_keys
+              echo "Public key injected"
+          securityContext:
+            runAsUser: 0
+          volumeMounts:
+            - name: keyvault-secrets
+              mountPath: "/mnt/secrets"
+              readOnly: true
+            - name: etc-shared
+              mountPath: "/etc-shared"
+            - name: home-shared
+              mountPath: "/home-shared"
+          env:
+            - name: DEVUSER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: claudecode-credentials
+                  key: password
+            - name: DEVUSER_PUBKEY
+              valueFrom:
+                secretKeyRef:
+                  name: claudecode-credentials
+                  key: pubkey
+
+      containers:
+        - name: claudecode
+          image: meazprdshdinfacr.azurecr.io/claudecode:latest
+          imagePullPolicy: Always
+          command:
+            - /bin/bash
+            - -c
+            - |
+              # Apply shared shadow file
+              cp /etc-shared/shadow /etc/shadow
+              chmod 640 /etc/shadow
+
+              # Apply shared authorized_keys
+              mkdir -p /home/claudecode/.ssh
+              cp /home-shared/.ssh/authorized_keys /home/claudecode/.ssh/authorized_keys
+              chmod 700 /home/claudecode/.ssh
+              chmod 600 /home/claudecode/.ssh/authorized_keys
+              chown -R claudecode:claudecode /home/claudecode/.ssh
+
+              /usr/sbin/sshd -D
+          securityContext:
+            runAsUser: 0
+          resources:
+            requests:
+              memory: "512Mi"
+              cpu: "500m"
+            limits:
+              memory: "2048Mi"
+              cpu: "2000m"
+          ports:
+            - containerPort: 22
+          volumeMounts:
+            - name: keyvault-secrets
+              mountPath: "/mnt/secrets"
+              readOnly: true
+            - name: etc-shared
+              mountPath: "/etc-shared"
+            - name: home-shared
+              mountPath: "/home-shared"
+
+      dnsConfig:
+        searches:
+          - int.minterellison.com
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: claudecode
+  namespace: claudecode
+  annotations:
+    service.beta.kubernetes.io/azure-load-balancer-internal: "true"
+spec:
+  selector:
+    app: claudecode
+  type: LoadBalancer
+  ports:
+    - port: 22
+      protocol: TCP
+      targetPort: 22
